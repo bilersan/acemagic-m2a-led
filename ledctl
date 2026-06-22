@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# ledctl - AceMagic M2A Starship LED control.
+# Friendly wrapper around ec_rw (raw EC port I/O on 0x4E/0x4F). Needs root (ioperm).
+#
+# Hardware-verified register map:
+#   EC[0xC4FC] = top RGB strip effect (applies immediately on write):
+#       0x00 rainbow | 0x01 off | 0x02 rainbow | 0x03 breathe/heartbeat | 0x04 fade
+#   EC[0xC422] = bottom white "logo" projector on/off: 0x01 on | 0x00 off (independent of RGB)
+#   EC[0x1060] = startup init strobe (0x80); does not latch, not needed at runtime
+# NOTE: this firmware exposes preset EFFECTS only - there is no arbitrary RGB color register.
+#
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")" && pwd)"
+EC="$DIR/ec_rw"
+command -v "$EC" >/dev/null 2>&1 || [ -x "$EC" ] || EC="$(command -v ec_rw || true)"
+[ -n "${EC:-}" ] && [ -x "$EC" ] || { echo "ledctl: ec_rw not found (build it: make)" >&2; exit 1; }
+if [ "$(id -u)" -ne 0 ]; then
+  echo "ledctl: must run as root (EC port I/O). e.g. sudo $0 $*" >&2
+  exit 1
+fi
+
+usage() {
+  cat <<EOF
+ledctl - AceMagic M2A Starship LED control (run as root)
+  ledctl rgb {rainbow|breathe|fade|off}   top RGB strip effect
+  ledctl logo {on|off}                    bottom white logo projector
+  ledctl status                           read current LED registers
+  ledctl raw <reg-hex> <val-hex>          escape hatch (e.g. raw 0xC4FC 0x02)
+EOF
+}
+
+rgb() {
+  local m
+  case "${1:-}" in
+    rainbow)                 m=0x00 ;;
+    off)                     m=0x01 ;;
+    breathe|heartbeat)       m=0x03 ;;
+    fade|transition)         m=0x04 ;;
+    *) echo "ledctl rgb {rainbow|breathe|fade|off}" >&2; exit 2 ;;
+  esac
+  "$EC" write 0xC4FC "$m" >/dev/null
+  echo "rgb -> ${1} (C4FC=${m})"
+}
+
+logo() {
+  local v
+  case "${1:-}" in
+    on)  v=0x01 ;;
+    off) v=0x00 ;;
+    *) echo "ledctl logo {on|off}" >&2; exit 2 ;;
+  esac
+  "$EC" write 0xC422 "$v" >/dev/null
+  echo "logo -> ${1} (C422=${v})"
+}
+
+status() {
+  printf 'rgb  C4FC = %s\n' "$("$EC" read 0xC4FC | sed 's/.*=//')"
+  printf 'logo C422 = %s\n' "$("$EC" read 0xC422 | sed 's/.*=//')"
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  rgb)    rgb "${1:-}" ;;
+  logo)   logo "${1:-}" ;;
+  status) status ;;
+  raw)    "$EC" write "${1:?reg}" "${2:?val}" ;;
+  *)      usage ;;
+esac
