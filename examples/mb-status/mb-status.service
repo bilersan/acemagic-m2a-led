@@ -1,0 +1,5 @@
+[Unit]
+Description=mb light/status sync (strip, panel)
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mb-status

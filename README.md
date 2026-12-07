@@ -122,6 +122,40 @@ See [docs/reverse-engineering.md](docs/reverse-engineering.md). Short version:
   by [Michi4/acemagic-s3a-rgb](https://github.com/Michi4/acemagic-s3a-rgb) and was
   verified live on a CYX-family unit (effect and lamp writes confirmed visually).
 
+## Headless status sync (`examples/mb-status`)
+
+On a headless unit the lights can double as a health indicator. `examples/mb-status`
+contains a systemd-timer script that syncs them with system health:
+
+- **healthy:** RGB strip `off`, panel theme `tokyonight`
+- **problem:** RGB strip `breathe`, panel theme `ember` (warm/red)
+
+Note: this firmware exposes **preset effects only — there is no arbitrary color
+register**, so a single-color "red breathe" is not possible; the strip effect is
+the attention signal and the panel theme carries the color.
+
+Everything is configured in `/etc/mb-status.conf`: strip effect per state, panel
+theme per state, disk/load thresholds, failed-unit allowlist, critical services,
+and extra checks:
+
+```
+CUSTOM_CHECKS=(
+  "kahya-opet:systemctl is-active --quiet kahya-opet.service"
+  "dns-resolver:dig +short one.one.one.one @127.0.0.1 | grep -q ."
+)
+```
+
+Install on a unit (needs `acec` from this repo and `ht32panelctl` from
+[ananthb/ht32-panel](https://github.com/ananthb/ht32-panel) for the front panel):
+
+```sh
+sudo examples/mb-status/install.sh
+```
+
+Runs every 60 s via `mb-status.timer` and writes the EC only on state changes.
+`sudo mb-status test-alarm` / `test-normal` preview the visuals without touching
+the state machine.
+
 ## Other models
 
 The vendor-tool family is shared, but **each unit's EC interface and register

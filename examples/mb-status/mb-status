@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# mb-status - sync a unit's lights with system health (root, runs from timer).
+#
+#   healthy: RGB strip STRIP_NORMAL effect, panel THEME_NORMAL theme
+#   problem: RGB strip STRIP_ALARM effect,  panel THEME_ALARM theme
+#
+# Configure via /etc/mb-status.conf (see mb-status.conf in this directory).
+# Checks: failed systemd units (allowlist), critical services, custom checks,
+# root disk usage, 5-minute load. EC/panel written only on state transitions.
+# The logo lamp is intentionally not managed (owner decision: always off).
+#
+# Requires: acec (this repo), ht32panelctl (ananthb/ht32-panel).
+# Usage: mb-status [run|test-alarm|test-normal]
+#
+# SPDX-License-Identifier: MIT
+set -uo pipefail
+
+CONF=/etc/mb-status.conf
+STATEDIR=/var/lib/mb-status
+STATE=$STATEDIR/state
+ACEC=/usr/local/bin/acec
+CTL=/usr/bin/ht32panelctl
+
+# defaults (overridden by $CONF)
+ALLOW_FAILED="mb-status.service"
+CRITICAL=""
+CHECK_FAILED_UNITS=1
+CHECK_DISK=1
+DISK_PATH="/"
+DISK_PCT=90
+CHECK_LOAD=1
+LOAD_MULT=2
+STRIP_NORMAL="off"
+STRIP_ALARM="breathe"
+THEME_NORMAL="tokyonight"
+THEME_ALARM="ember"
+CUSTOM_CHECKS=()
+
+[ -r "$CONF" ] && . "$CONF"
+
+mkdir -p "$STATEDIR"
+
+strip_mode() {
+  case "$1" in
+    off) echo 0 ;;
+    auto) echo 1 ;;
+    rainbow) echo 2 ;;
+    breathe|heartbeat) echo 3 ;;
+    color|cycle|color-cycle) echo 4 ;;
+    *) echo 0 ;;
+  esac
+}
+
+apply() { # apply <normal|alarm>
+  if [ "$1" = alarm ]; then
+    "$ACEC" mode "$(strip_mode "$STRIP_ALARM")" >/dev/null 2>&1 || true
+    "$CTL" theme set "$THEME_ALARM" >/dev/null 2>&1 || true
+  else
+    "$ACEC" mode "$(strip_mode "$STRIP_NORMAL")" >/dev/null 2>&1 || true
+    "$CTL" theme set "$THEME_NORMAL" >/dev/null 2>&1 || true
+  fi
+}
+
+case "${1:-run}" in
+  test-alarm) apply alarm; logger -t mb-status "test-alarm applied"; exit 0 ;;
+  test-normal) apply normal; logger -t mb-status "test-normal applied"; exit 0 ;;
+  run) ;;
+  *) echo "usage: mb-status [run|test-alarm|test-normal]" >&2; exit 2 ;;
+esac
+
+problems=""
+
+if [ "$CHECK_FAILED_UNITS" = 1 ]; then
+  while read -r u; do
+    [ -n "$u" ] || continue
+    skip=0
+    for a in $ALLOW_FAILED; do
+      [ "$u" = "$a" ] && { skip=1; break; }
+    done
+    [ "$skip" = 1 ] || problems="$problems failed:$u"
+  done < <(systemctl list-units --state=failed --no-legend --plain 2>/dev/null | awk '{print $1}')
+fi
+
+for s in $CRITICAL; do
+  st=$(systemctl is-active "$s" 2>/dev/null) || st=inactive
+  [ "$st" = "active" ] || problems="$problems down:$s"
+done
+
+if [ "$CHECK_DISK" = 1 ]; then
+  pct=$(df --output=pcent "$DISK_PATH" | tail -1 | tr -dc '0-9')
+  [ "${pct:-0}" -ge "$DISK_PCT" ] && problems="$problems disk:${pct}%"
+fi
+
+if [ "$CHECK_LOAD" = 1 ]; then
+  n=$(nproc); l5=$(cut -d' ' -f3 /proc/loadavg)
+  if awk -v l="$l5" -v m="$LOAD_MULT" -v n="$n" 'BEGIN{exit !(l > m*n)}'; then
+    problems="$problems load:$l5"
+  fi
+fi
+
+for c in "${CUSTOM_CHECKS[@]:-}"; do
+  [ -n "$c" ] || continue
+  name="${c%%:*}"; cmd="${c#*:}"
+  if ! bash -c "$cmd" >/dev/null 2>&1; then
+    problems="$problems custom:$name"
+  fi
+done
+
+prev=$(cat "$STATE" 2>/dev/null || true)
+[ -n "${prev:-}" ] || prev=unknown
+cur=normal
+[ -n "$problems" ] && cur=alarm
+
+[ "$cur" = "$prev" ] && exit 0
+
+apply "$cur"
+if [ "$cur" = alarm ]; then
+  logger -t mb-status "ALARM:$problems"
+else
+  logger -t mb-status "recovered (was $prev)"
+fi
+echo "$cur" > "$STATE"
+exit 0
