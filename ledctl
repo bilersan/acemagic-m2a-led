@@ -1,69 +1,146 @@
 #!/usr/bin/env bash
-# ledctl - AceMagic M2A Starship LED control.
-# Friendly wrapper around ec_rw (raw EC port I/O on 0x4E/0x4F). Needs root (ioperm).
+# ledctl - ACEMAGIC mini-PC LED control (run as root)
 #
-# Hardware-verified register map:
-#   EC[0xC4FC] = top RGB strip effect (applies immediately on write):
-#       0x00 rainbow | 0x01 off | 0x02 rainbow | 0x03 breathe/heartbeat | 0x04 fade
-#   EC[0xC422] = bottom white "logo" projector on/off: 0x01 on | 0x00 off (independent of RGB)
-#   EC[0x1060] = startup init strobe (0x80); does not latch, not needed at runtime
-# NOTE: this firmware exposes preset EFFECTS only - there is no arbitrary RGB color register.
+# Two hardware variants share the same CYX vendor tool but use different EC interfaces:
+#
+#   sio  (AceMagic M2A Starship, i9-12900H unit): Super-I/O EC, ports 0x4E/0x4F
+#          EC[0xC4FC] = top RGB strip effect (applies immediately):
+#              0x00 rainbow | 0x01 off | 0x02 rainbow | 0x03 breathe | 0x04 fade
+#          EC[0xC422] = bottom logo projector: 0x01 on | 0x00 off
+#
+#   acpi (S3A/F3A/CYX-family units): ACPI EC, ports 0x62/0x66
+#          EC[0xFC] = RGB strip effect:
+#              0x00 off | 0x01 auto (hidden mode) | 0x02 rainbow | 0x03 breathe | 0x04 color
+#          EC[0x22] bit0 = logo "lamp" (read-modify-write)
+#
+# In auto mode ledctl prefers the SIO backend when EC[0xC4FC] holds a live
+# effect value (0x00-0x04), else the ACPI backend. Override with --backend=.
 #
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
-EC="$DIR/ec_rw"
-command -v "$EC" >/dev/null 2>&1 || [ -x "$EC" ] || EC="$(command -v ec_rw || true)"
-[ -n "${EC:-}" ] && [ -x "$EC" ] || { echo "ledctl: ec_rw not found (build it: make)" >&2; exit 1; }
+
+find_tool() {
+  if [ -x "$DIR/$1" ]; then echo "$DIR/$1"
+  elif command -v "$1" >/dev/null 2>&1; then command -v "$1"
+  else echo ""; fi
+}
+SIO="$(find_tool ec_rw)"
+ACPI="$(find_tool acec)"
+BACKEND=auto
+
+ARGS=()
+for a in "$@"; do
+  case "$a" in
+    --backend=*) BACKEND="${a#--backend=}" ;;
+    *) ARGS+=("$a") ;;
+  esac
+done
+if [ ${#ARGS[@]} -gt 0 ]; then set -- "${ARGS[@]}"; else set --; fi
+
 if [ "$(id -u)" -ne 0 ]; then
   echo "ledctl: must run as root (EC port I/O). e.g. sudo $0 $*" >&2
   exit 1
 fi
 
-usage() {
-  cat <<EOF
-ledctl - AceMagic M2A Starship LED control (run as root)
-  ledctl rgb {rainbow|breathe|fade|off}   top RGB strip effect
-  ledctl logo {on|off}                    bottom white logo projector
-  ledctl status                           read current LED registers
-  ledctl raw <reg-hex> <val-hex>          escape hatch (e.g. raw 0xC4FC 0x02)
-EOF
+sio_sig_ok()   { [ -n "$SIO" ] && "$SIO" probe 2>/dev/null | grep -q "SIGNATURE MATCH"; }
+acpi_ok()      { [ -n "$ACPI" ] && "$ACPI" probe >/dev/null 2>&1; }
+sio_eff_live() {
+  [ -n "$SIO" ] || return 1
+  local a b
+  a="$("$SIO" read 0xC4FC 2>/dev/null | sed 's/.*=//')" || return 1
+  b="$("$SIO" read 0xC4FC 2>/dev/null | sed 's/.*=//')" || return 1
+  case "$a $b" in
+    *"0x0"[0-4]" 0x0"[0-4]) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
-rgb() {
+pick_backend() {
+  case "$BACKEND" in
+    sio)  echo sio ;;
+    acpi) echo acpi ;;
+    auto)
+      if acpi_ok && sio_sig_ok; then
+        if sio_eff_live; then echo sio; else echo acpi; fi
+      elif acpi_ok; then echo acpi
+      elif sio_sig_ok; then echo sio
+      else echo none; fi ;;
+    *) echo none ;;
+  esac
+}
+
+usage() {
+  cat <<USG
+ledctl - ACEMAGIC LED control (run as root; backend: ${BACKEND})
+  ledctl [--backend=sio|acpi|auto] rgb {rainbow|breathe|fade|off|color|auto}
+  ledctl [--backend=...] logo {on|off}      bottom logo projector
+  ledctl [--backend=...] status             current registers + active backend
+  ledctl [--backend=sio]     raw <reg> <val>   SIO escape hatch (e.g. raw 0xC4FC 0x02)
+Backend notes:
+  sio  = M2A Starship (Super-I/O EC 0x4E/0x4F, regs 0xC4FC/0xC422)
+  acpi = S3A/F3A/CYX-family (ACPI EC 0x62/0x66, regs 0xFC/0x22)
+  Effect value semantics differ per backend (see header of this script).
+USG
+}
+
+B="$(pick_backend)"
+[ "$B" != "none" ] || { echo "ledctl: no responding EC backend found (build first: make)" >&2; exit 1; }
+
+rgb_sio() {
   local m
   case "${1:-}" in
-    rainbow)                 m=0x00 ;;
-    off)                     m=0x01 ;;
-    breathe|heartbeat)       m=0x03 ;;
-    fade|transition)         m=0x04 ;;
-    *) echo "ledctl rgb {rainbow|breathe|fade|off}" >&2; exit 2 ;;
+    rainbow) m=0x00 ;;
+    off) m=0x01 ;;
+    breathe|heartbeat) m=0x03 ;;
+    fade|transition) m=0x04 ;;
+    *) echo "sio rgb modes: rainbow|off|breathe|fade" >&2; exit 2 ;;
   esac
-  "$EC" write 0xC4FC "$m" >/dev/null
-  echo "rgb -> ${1} (C4FC=${m})"
+  "$SIO" write 0xC4FC "$m" >/dev/null
+  echo "rgb -> ${1} (C4FC=${m}, backend=sio)"
 }
-
-logo() {
+rgb_acpi() {
+  local m
+  case "${1:-}" in
+    off) m=0x00 ;;
+    auto) m=0x01 ;;
+    rainbow) m=0x02 ;;
+    breathe|heartbeat) m=0x03 ;;
+    color|color-cycle|fade|transition) m=0x04 ;;
+    *) echo "acpi rgb modes: off|auto|rainbow|breathe|color" >&2; exit 2 ;;
+  esac
+  "$ACPI" mode "$m" >/dev/null
+  echo "rgb -> ${1} (FC=${m}, backend=acpi)"
+}
+logo_sio() {
   local v
   case "${1:-}" in
-    on)  v=0x01 ;;
-    off) v=0x00 ;;
+    on) v=0x01 ;; off) v=0x00 ;;
     *) echo "ledctl logo {on|off}" >&2; exit 2 ;;
   esac
-  "$EC" write 0xC422 "$v" >/dev/null
-  echo "logo -> ${1} (C422=${v})"
+  "$SIO" write 0xC422 "$v" >/dev/null
+  echo "logo -> ${1} (C422=${v}, backend=sio)"
 }
-
-status() {
-  printf 'rgb  C4FC = %s\n' "$("$EC" read 0xC4FC | sed 's/.*=//')"
-  printf 'logo C422 = %s\n' "$("$EC" read 0xC422 | sed 's/.*=//')"
+logo_acpi() {
+  case "${1:-}" in
+    on|off) "$ACPI" lamp "$1" ;;
+    *) echo "ledctl logo {on|off}" >&2; exit 2 ;;
+  esac
 }
 
 cmd="${1:-}"; shift || true
 case "$cmd" in
-  rgb)    rgb "${1:-}" ;;
-  logo)   logo "${1:-}" ;;
-  status) status ;;
-  raw)    "$EC" write "${1:?reg}" "${2:?val}" ;;
+  rgb)    if [ "$B" = sio ]; then rgb_sio "${1:-}"; else rgb_acpi "${1:-}"; fi ;;
+  logo)   if [ "$B" = sio ]; then logo_sio "${1:-}"; else logo_acpi "${1:-}"; fi ;;
+  status) if [ "$B" = sio ]; then
+            echo "backend: sio"
+            printf 'rgb  C4FC = %s\n' "$("$SIO" read 0xC4FC | sed 's/.*=//')"
+            printf 'logo C422 = %s\n' "$("$SIO" read 0xC422 | sed 's/.*=//')"
+          else
+            echo "backend: acpi"
+            "$ACPI" probe
+          fi ;;
+  raw)    if [ "$B" = sio ]; then "$SIO" write "${1:?reg}" "${2:?val}"
+          else echo "raw writes are sio-only (acpi writes are restricted to 0xFC/0x22)" >&2; exit 2; fi ;;
   *)      usage ;;
 esac

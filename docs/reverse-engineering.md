@@ -92,3 +92,34 @@ are the real, tool-used registers, so they are safe on this model) and observe:
 The port protocol and the signature are likely shared across models, but the LED
 register addresses are not. Repeat the shim capture with your model's vendor tool
 to find its addresses, then drive them with `ec_rw` / `ledctl`.
+
+## The ACPI-EC variant (S3A/F3A/CYX-family units)
+
+A second hardware variant in the same CYX vendor-tool family puts the LED
+registers in the **ACPI EC** address space instead of the Super-I/O EC RAM —
+same effect-value semantics, different interface and register addresses. On
+such a unit the SIO map above does **not** apply: the SIO EC RAM 0xC4xx region
+holds dynamic sensor data instead, while writes to it are accepted and simply
+go nowhere visible.
+
+The interface is the classic ACPI EC transaction on ports `0x62` (data) and
+`0x66` (status/command), polling IBF (status bit 0x02) / OBF (status bit 0x01):
+
+- read:  `out(0x66, 0x80)`, `out(0x62, reg)`, wait OBF, `in(0x62)`
+- write: `out(0x66, 0x81)`, `out(0x62, reg)`, `out(0x62, val)`
+
+Verified register map (values observed live on an i9-12900H CYX unit; the
+protocol notes match [Michi4/acemagic-s3a-rgb](https://github.com/Michi4/acemagic-s3a-rgb),
+whose `docs/protocol.md` documents the same map decoded from `LedControl_S3A_F3A.exe`):
+
+| Register | Meaning |
+|----------|---------|
+| `0xFC`   | RGB strip effect: `0x00` off, `0x01` auto (hidden in the GUI), `0x02` rainbow, `0x03` breathe, `0x04` color-cycle |
+| `0x22`   | logo "lamp": bit0 on/off, written as read-modify-write |
+| `0xD4`   | read-only status (values 1–3 observed; purpose unconfirmed) |
+
+On Linux the same registers are reachable via the kernel EC debugfs
+(`CONFIG_ACPI_EC_DEBUGFS` / `ec_sys`) — but only if the DSDT declares the EC as
+a `PNP0C09` device. On the unit verified here the firmware declares none, so
+`ec_sys` exposes nothing and user-space must do the raw port I/O itself; that
+is what [`acec`](../acec.c) does (writes are restricted to `0xFC` and `0x22`).
