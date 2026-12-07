@@ -1,0 +1,10 @@
+[Unit]
+Description=SSH tunnel to tensorfold metrics on sparx (GLM-5.3)
+After=network-online.target
+Wants=network-online.target
+[Service]
+ExecStart=/usr/bin/ssh -N -T -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new -L 127.0.0.1:30000:127.0.0.1:30000 ersan@192.168.68.52
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target

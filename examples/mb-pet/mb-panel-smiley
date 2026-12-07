@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+# mb-panel-smiley - draw a smiley on the ACEMAGIC front panel (Holtek HT32 04d9:fd01).
+# Stops ht32-panel while running (it would repaint over us) and restarts it on exit.
+# Packet format follows ananthb/ht32-panel crates/ht32-panel-hw/src/lcd/protocol.rs:
+#   4105-byte buffer = 1 report byte (0x00) + 8-byte header + 4096 data
+#   redraw: 0x55 0xA3 <phase 0xF0/0xF1/0xF2> <seq> <offset BE> <size BE> + RGB565 BE pixels
+#   heartbeat: 0x55 0xA1 0xF2 <h> <m> <s>  (keeps the device alive)
+# SPDX-License-Identifier: MIT
+import math, signal, subprocess, sys, time
+import usb.core, usb.util
+
+VID, PID = 0x04D9, 0xFD01
+W, H = 320, 170
+SIG, CMD_CONFIG, CMD_REDRAW = 0x55, 0xA1, 0xA3
+PH_START, PH_CONT, PH_END = 0xF0, 0xF1, 0xF2
+DATA_SIZE, FINAL, CHUNKS = 4096, 2304, 27
+EP_OUT = 0x02
+
+subprocess.run(["systemctl", "stop", "ht32-panel.service"], check=False)
+time.sleep(2)
+
+dev = usb.core.find(idVendor=VID, idProduct=PID)
+if dev is None:
+    sys.exit("panel (04d9:fd01) not found")
+try:
+    if dev.is_kernel_driver_active(1):
+        dev.detach_kernel_driver(1)
+except Exception:
+    pass
+try:
+    dev.get_active_configuration()
+except usb.core.USBError:
+    dev.set_configuration()
+usb.util.claim_interface(dev, 1)
+
+def send(buf):
+    # interrupt OUT on EP2; hidapi-style: report byte 0 is omitted on the wire
+    dev.write(EP_OUT, bytes(buf[1:]), 5000)
+
+def heartbeat():
+    t = time.localtime()
+    b = bytearray(4105)
+    b[1] = SIG; b[2] = CMD_CONFIG; b[3] = 0xF2
+    b[4] = t.tm_hour; b[5] = t.tm_min; b[6] = t.tm_sec
+    send(b)
+
+def config_orientation():
+    b = bytearray(4105)
+    b[1] = SIG; b[2] = CMD_CONFIG; b[3] = 0xF1; b[4] = 0x01  # landscape
+    send(b)
+    time.sleep(0.05)
+
+def refresh(x, y, w, h, fb):
+    assert w * h <= 2048
+    b = bytearray(4105)
+    b[1] = SIG; b[2] = 0xA2
+    b[3] = x & 0xFF; b[4] = (x >> 8) & 0xFF
+    b[5] = y & 0xFF; b[6] = (y >> 8) & 0xFF
+    b[7] = w & 0xFF; b[8] = h & 0xFF
+    for j in range(w * h):
+        p = fb[(y + j // w) * W + (x + j % w)]
+        b[9 + 2*j] = (p >> 8) & 0xFF
+        b[10 + 2*j] = p & 0xFF
+    send(b)
+    time.sleep(0.02)
+
+def paint(fb):
+    cols = [(0, 128), (128, 128), (256, 64)]
+    rows = [(yy, 16) for yy in range(0, 160, 16)] + [(160, 10)]
+    for (yy, hh) in rows:
+        for (xx, ww) in cols:
+            refresh(xx, yy, ww, hh, fb)
+
+YELLOW, BLACK = 0xFFE0, 0x0000
+fb = [0x0000] * (W * H)
+cx, cy, r = 160, 85, 62
+for dy in range(-r, r + 1):
+    span = int(math.sqrt(r*r - dy*dy))
+    for dx in range(-span, span + 1):
+        fb[(cy+dy)*W + cx+dx] = YELLOW
+for ex in (cx - 24, cx + 24):
+    ey = cy - 18
+    for dy in range(-8, 9):
+        span = int(math.sqrt(max(0, 64 - dy*dy)))
+        for dx in range(-span, span + 1):
+            fb[(ey+dy)*W + ex+dx] = BLACK
+for adeg in range(15, 166):
+    a = math.radians(adeg)
+    for rr in range(34, 39):
+        x = int(round(cx + rr * math.cos(a)))
+        y = int(round(cy + 14 + rr * math.sin(a)))
+        if 0 <= x < W and 0 <= y < H:
+            fb[y*W + x] = BLACK
+
+config_orientation()
+paint(fb)
+print("smiley drawn; keeping alive with heartbeats (Ctrl-C / SIGTERM restores the panel)")
+
+running = True
+def stop(*a):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+signal.signal(signal.SIGTERM, stop)
+try:
+    while running:
+        heartbeat()
+        time.sleep(1)
+finally:
+    subprocess.run(["systemctl", "start", "ht32-panel.service"], check=False)

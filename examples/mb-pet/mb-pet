@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+# mb-pet - token-fed virtual pet living on the ACEMAGIC front panel (04d9:fd01).
+#
+# Feeds on LLM token counters (tensorfold Prometheus endpoint, reached through
+# the mb-tensorfold SSH tunnel on 127.0.0.1:30000/metrics). Takes over the
+# panel from ht32-panel while running; the health card returns when it stops.
+#
+# States (priority): sick (mb-status alarm) > excited (tok/s > EXCITED_TOKPS or
+# requests running) > eating (tok/s > 0) > sleep (SLEEP_START..SLEEP_END and no
+# tokens) > idle. Bottom bar: level L1..Ln + progress to the next lifetime
+# milestone; tokens eaten today (local date) and current tok/s.
+#
+# Configure via /etc/mb-pet.conf (KEY=VALUE, see mb-pet.conf); all keys optional.
+# Persistent state: /var/lib/mb-pet/state.json {base,last,ts,day,day_start_total}.
+# Requires: python3, python3-usb (pyusb). Run as root.
+# Usage: mb-pet [--selftest]
+#
+# SPDX-License-Identifier: MIT
+import json, math, os, re, signal, subprocess, sys, time, urllib.request
+
+VID, PID = 0x04D9, 0xFD01
+W, H = 320, 170
+SIG, CMD_CONFIG = 0x55, 0xA1
+EP_OUT = 0x02
+CONF = "/etc/mb-pet.conf"
+METRICS = "http://127.0.0.1:30000/metrics"
+STATE_DIR = "/var/lib/mb-pet"
+STATE_FILE = STATE_DIR + "/state.json"
+STATUS_STATE = "/var/lib/mb-status/state"
+
+DEFAULTS = {
+    "LEVELS": "0,500000,2000000,5000000,10000000",
+    "EXCITED_TOKPS": "200", "POLL_SEC": "5", "FRAME_SEC": "0.5",
+    "SLEEP_START": "23", "SLEEP_END": "7",
+    "COLOR_NORMAL": "0x07E0", "COLOR_EXCITED": "0x07FF",
+    "COLOR_SLEEP": "0x003F", "COLOR_SICK": "0xF800",
+}
+
+BLACK, WHITE, YELLOW, GRAY, DIMBAR = 0x0000, 0xFFFF, 0xFFE0, 0x8410, 0x2104
+
+def _int(s):  # accepts 0x07E0, 500_000, 07
+    s = s.strip()
+    return int(s, 16) if s.lower().startswith("0x") else int(s)
+
+def _levels(s):
+    return sorted(_int(x) for x in s.split(","))
+
+def load_conf(path=CONF):
+    raw = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    raw[k.strip()] = v.strip().strip("\"'")
+    except OSError:
+        pass
+    for k in raw.keys() - DEFAULTS.keys():
+        print("mb-pet.conf: unknown key %s ignored" % k, flush=True)
+    cfg = {}
+    for k, d in DEFAULTS.items():
+        conv = _levels if k == "LEVELS" else float if k in ("EXCITED_TOKPS", "POLL_SEC", "FRAME_SEC") else _int
+        try:
+            cfg[k] = conv(raw.get(k, d))
+        except ValueError:
+            print("mb-pet.conf: bad %s=%r, using %s" % (k, raw[k], d), flush=True)
+            cfg[k] = conv(d)
+    return cfg
+
+def dim(c):
+    return (c >> 1) & 0x7BEF  # half brightness per RGB565 channel
+
+# 3x5 glyphs, one int per row, bit 2 = left column
+FONT = {'0':[7,5,5,5,7],'1':[2,6,2,2,7],'2':[7,1,7,4,7],'3':[7,1,3,1,7],
+        '4':[5,5,7,1,1],'5':[7,4,7,1,7],'6':[7,4,7,5,7],'7':[7,1,1,2,2],
+        '8':[7,5,7,5,7],'9':[7,5,7,1,7],'.':[0,0,0,0,2],':':[0,2,0,2,0],
+        '/':[1,1,2,4,4],'-':[0,0,7,0,0],'k':[5,5,6,5,5],'M':[5,7,5,5,5],
+        'L':[4,4,4,4,7],'t':[2,7,2,2,3],'o':[0,7,5,5,7],'d':[1,1,7,5,7],
+        'a':[0,3,5,5,3],'y':[0,5,5,2,4],'s':[0,3,4,1,6],' ':[0,0,0,0,0]}
+
+def text_w(s, sc):
+    return 4 * sc * len(s) - sc
+
+def draw_text(fb, x, y, s, color, sc=2):
+    for ch in s:
+        g = FONT.get(ch, FONT[' '])
+        for ry in range(5):
+            for rx in range(3):
+                if g[ry] >> (2 - rx) & 1:
+                    for py in range(sc):
+                        for px in range(sc):
+                            fb[(y + ry*sc + py)*W + x + rx*sc + px] = color
+        x += 4 * sc
+
+def fill(fb, x, y, w, h, c):
+    for yy in range(y, y + h):
+        fb[yy*W + x:yy*W + x + w] = [c] * w
+
+def fmt_tok(n):
+    if n >= 1_000_000: return "%.1fM" % (n / 1_000_000)
+    if n >= 1_000: return "%.1fk" % (n / 1_000)
+    return str(int(n))
+
+def draw_pet(fb, state, frame, cfg):
+    cx, r = 160, 30
+    cy = 78 + (-2 if state == 'excited' and frame == 1 else 0)
+    col = {'excited': cfg["COLOR_EXCITED"], 'eating': cfg["COLOR_NORMAL"],
+           'idle': dim(cfg["COLOR_NORMAL"]), 'sleep': cfg["COLOR_SLEEP"],
+           'sick': cfg["COLOR_SICK"]}[state]
+    for dy in range(-r, r + 1):
+        span = int(math.sqrt(r * r + r - dy * dy))  # +r: no 1-px nubs at the poles
+        for dx in range(-span, span + 1):
+            fb[(cy + dy) * W + cx + dx] = col
+    for fx in (cx - 17, cx + 9):
+        for dy in range(r - 1, r + 4):
+            for dx in range(0, 9):
+                fb[(cy + dy) * W + fx + dx] = col
+    ey = cy - 10
+    blink = frame == 1 and state in ('idle', 'eating')
+    if state == 'sleep' or blink:
+        for ex in (cx - 16, cx + 8):
+            for dx in range(0, 8):
+                fb[ey * W + ex + dx] = BLACK
+    elif state == 'sick':
+        for ex in (cx - 14, cx + 10):
+            for k in range(-2, 3):
+                fb[(ey - 3 + abs(k)) * W + ex + k] = BLACK
+                fb[(ey + 3 - abs(k)) * W + ex + k] = BLACK
+    else:
+        for ex in (cx - 16, cx + 8):
+            for dy in range(-4, 3):
+                for dx in range(0, 6):
+                    fb[(ey + dy) * W + ex + dx] = BLACK
+    my = cy + 9
+    if state == 'sick':
+        for dx in range(-6, 7):
+            fb[my * W + cx + dx] = BLACK
+    elif state == 'sleep':
+        for dx in (0, 1):
+            fb[my * W + cx + dx] = BLACK
+            fb[(my + 1) * W + cx + dx] = BLACK
+    else:
+        for dx in range(-7, 8):
+            fb[(my + (2 if abs(dx) < 4 else 0)) * W + cx + dx] = BLACK
+    if state in ('idle', 'sleep'):
+        draw_text(fb, 204, 40, "0", WHITE, 1); draw_text(fb, 216, 30, "0", WHITE, 1)
+
+def draw_bar(fb, level, frac, daily, tokps, cfg):
+    # y=150..169: row 1 (151..160) level + progress, row 2 (163..167) today | tok/s.
+    # y=168..169 and x=0..1/318..319 stay free for the sick border.
+    fill(fb, 0, 150, W, 20, BLACK)
+    label = "L%d" % (level + 1)
+    draw_text(fb, 4, 151, label, WHITE)
+    x0, x1 = 4 + text_w(label, 2) + 6, W - 5
+    fill(fb, x0, 153, x1 - x0, 6, DIMBAR)
+    fill(fb, x0, 153, int((x1 - x0) * min(1.0, max(0.0, frac))), 6, cfg["COLOR_NORMAL"])
+    draw_text(fb, 4, 163, fmt_tok(daily) + " today", WHITE, 1)
+    rate = (fmt_tok(tokps) if tokps >= 0 else "--") + "/s"
+    draw_text(fb, W - 4 - text_w(rate, 1), 163, rate, YELLOW if tokps > 0 else GRAY, 1)
+
+def level_of(lifetime, levels):
+    level = 0
+    for i, v in enumerate(levels):
+        if lifetime >= v:
+            level = i
+    if level >= len(levels) - 1:
+        return level, 1.0
+    return level, (lifetime - levels[level]) / (levels[level + 1] - levels[level])
+
+def pick_state(sick, tokps, running_req, hour, cfg):
+    s, e = cfg["SLEEP_START"], cfg["SLEEP_END"]
+    night = (s <= hour < e) if s <= e else (hour >= s or hour < e)
+    if sick: return "sick"
+    if tokps > cfg["EXCITED_TOKPS"] or running_req > 0: return "excited"
+    if tokps > 0: return "eating"
+    if night and tokps == 0: return "sleep"
+    return "idle"
+
+def ingest(st, total, now, today):
+    """Fold a counter sample into the persisted state; return tok/s (-1 = unknown)."""
+    last = st.get("last")
+    if st.get("base") is None:
+        st["base"] = total
+    if last is not None and total < last:
+        # feeder restarted, counters reset to 0: shift baselines so lifetime/daily keep counting
+        st["base"] -= last
+        if "day_start_total" in st:
+            st["day_start_total"] -= last
+        last = 0
+    tokps = -1.0
+    if last is not None and st.get("ts", 0) > 0:
+        tokps = max(0.0, (total - last) / max(0.1, now - st["ts"]))
+    st["last"], st["ts"] = total, now
+    if st.get("day") != today:
+        st["day"], st["day_start_total"] = today, total
+    return tokps
+
+CNT = re.compile(r"^tensorfold:(?:prompt|generation)_tokens_total ([0-9.eE+]+)", re.M)
+RUN = re.compile(r"^tensorfold:requests_running ([0-9.eE+]+)", re.M)
+
+def poll():
+    try:
+        txt = urllib.request.urlopen(METRICS, timeout=3).read().decode()
+        vals = [int(float(m)) for m in CNT.findall(txt)]
+        run = int(float(RUN.search(txt).group(1)))
+        return sum(vals), run
+    except Exception:
+        return None, None
+
+def save_state(st):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE_FILE)  # atomic: a crash never leaves a truncated state
+
+def selftest():
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as f:
+        f.write('# c\nLEVELS="0, 1_000, 10"\nPOLL_SEC=2  # x\nCOLOR_SICK=0x001F\nSLEEP_START=09\nSLEEP_END=oops\n')
+    try:
+        cfg2 = load_conf(f.name)
+    finally:
+        os.unlink(f.name)
+    assert cfg2["LEVELS"] == [0, 10, 1000] and cfg2["POLL_SEC"] == 2.0
+    assert cfg2["COLOR_SICK"] == 0x001F and cfg2["SLEEP_START"] == 9 and cfg2["SLEEP_END"] == 7
+    cfg = load_conf(f.name)  # file now gone -> pure defaults
+    assert cfg["LEVELS"] == [0, 500000, 2000000, 5000000, 10000000] and cfg["COLOR_NORMAL"] == 0x07E0
+    assert level_of(0, cfg["LEVELS"]) == (0, 0.0) and level_of(10**9, cfg["LEVELS"]) == (4, 1.0)
+    assert level_of(1_250_000, cfg["LEVELS"]) == (1, 0.5)
+    assert pick_state(False, 0, 0, 23, cfg) == "sleep" and pick_state(False, 0, 0, 7, cfg) == "idle"
+    assert pick_state(False, 0, 0, 3, dict(cfg, SLEEP_START=1, SLEEP_END=6)) == "sleep"
+    assert pick_state(False, 0, 0, 0, dict(cfg, SLEEP_START=1, SLEEP_END=6)) == "idle"
+    assert pick_state(False, 201, 0, 12, cfg) == "excited" and pick_state(True, 999, 1, 12, cfg) == "sick"
+    assert pick_state(False, 5, 0, 12, cfg) == "eating" and pick_state(False, -1, 0, 23, cfg) == "idle"
+    st = {}
+    assert ingest(st, 1000, 100.0, "2026-12-07") == -1.0 and st["day_start_total"] == 1000
+    assert ingest(st, 1500, 105.0, "2026-12-07") == 100.0 and st["last"] - st["day_start_total"] == 500
+    ingest(st, 200, 110.0, "2026-12-07")  # counter reset: 1500 -> 0 -> 200
+    assert st["last"] - st["base"] == 700 and st["last"] - st["day_start_total"] == 700
+    ingest(st, 300, 115.0, "2026-12-08")  # midnight rollover
+    assert st["day"] == "2026-12-08" and st["last"] - st["day_start_total"] == 0
+    assert all(c in FONT for c in "0123456789.k M today/s-L")
+    fb = [BLACK] * (W * H)
+    for state in ("excited", "eating", "idle", "sleep", "sick"):
+        draw_pet(fb, state, 1, cfg)
+    draw_bar(fb, 9, 0.5, 1234.5e6, 99999, cfg)  # widest label/strings still fit
+    assert len(fb) == W * H and 4 + text_w("1234.5M today", 1) < W - 4 - text_w("99.9k/s", 1)
+    border = [fb[y * W + x] for y in range(150, H) for x in (0, 1, W - 2, W - 1)] + fb[168 * W:]
+    assert set(border) == {BLACK}, "bar must leave the sick-border pixels free"
+    print("selftest ok")
+
+def main():
+    import usb.core, usb.util
+    cfg = load_conf()
+    print("mb-pet: conf=%s levels=%s excited>%g tok/s sleep %02d-%02d" % (
+        CONF if os.path.exists(CONF) else "defaults", cfg["LEVELS"], cfg["EXCITED_TOKPS"],
+        cfg["SLEEP_START"], cfg["SLEEP_END"]), flush=True)
+
+    subprocess.run(["systemctl", "stop", "ht32-panel.service"], check=False)
+    time.sleep(2)
+    dev = usb.core.find(idVendor=VID, idProduct=PID)
+    if dev is None:
+        sys.exit("panel not found")
+    try:
+        if dev.is_kernel_driver_active(1):
+            dev.detach_kernel_driver(1)
+    except Exception:
+        pass
+    try:
+        dev.get_active_configuration()
+    except usb.core.USBError:
+        dev.set_configuration()
+    usb.util.claim_interface(dev, 1)
+
+    def send(buf):
+        dev.write(EP_OUT, bytes(buf[1:]), 5000)  # report byte 0 is omitted on the wire
+
+    def heartbeat():
+        t = time.localtime()
+        b = bytearray(4105)
+        b[1] = SIG; b[2] = CMD_CONFIG; b[3] = 0xF2
+        b[4] = t.tm_hour; b[5] = t.tm_min; b[6] = t.tm_sec
+        send(b)
+
+    def refresh(x, y, w, h, fb):
+        b = bytearray(4105)
+        b[1] = SIG; b[2] = 0xA2
+        b[3] = x & 0xFF; b[4] = (x >> 8) & 0xFF
+        b[5] = y & 0xFF; b[6] = (y >> 8) & 0xFF
+        b[7] = w & 0xFF; b[8] = h & 0xFF
+        for j in range(w * h):
+            p = fb[(y + j // w) * W + (x + j % w)]
+            b[9 + 2 * j] = (p >> 8) & 0xFF
+            b[10 + 2 * j] = p & 0xFF
+        send(b)
+        time.sleep(0.02)
+
+    def paint(fb):  # 3 col tiles x 11 row tiles, each w*h <= 2048
+        for yy, hh in [(y, 16) for y in range(0, 160, 16)] + [(160, 10)]:
+            for xx, ww in ((0, 128), (128, 128), (256, 64)):
+                refresh(xx, yy, ww, hh, fb)
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    try:
+        with open(STATE_FILE) as f:
+            st = json.load(f)
+    except Exception:
+        st = {}
+
+    running = True
+    def stop(*a):
+        nonlocal running
+        running = False
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+
+    last_log = last_poll = 0.0
+    frame, tokps, running_req, last_state = 0, -1.0, 0, ""
+    try:
+        while running:
+            now = time.time()
+            if now - last_poll >= cfg["POLL_SEC"]:
+                last_poll = now
+                total, run = poll()
+                if total is not None:
+                    tokps = ingest(st, total, now, time.strftime("%Y-%m-%d"))
+                    running_req = run
+                    save_state(st)
+                else:
+                    tokps = -1.0
+                    if now - last_log > 60:
+                        print("metrics unreachable (tunnel down?)", flush=True)
+                        last_log = now
+            last = st.get("last")
+            lifetime = last - st["base"] if last is not None else 0
+            daily = last - st.get("day_start_total", last) if last is not None else 0
+            level, frac = level_of(lifetime, cfg["LEVELS"])
+            try:
+                with open(STATUS_STATE) as f:
+                    sick = f.read().strip() == "alarm"
+            except Exception:
+                sick = False
+            state = pick_state(sick, tokps, running_req, time.localtime().tm_hour, cfg)
+            if state != last_state:
+                print("pet state: %s (L%d, life=%s, today=%s tok, %.1f tok/s)" % (
+                    state, level + 1, fmt_tok(lifetime), fmt_tok(daily), max(0, tokps)), flush=True)
+                last_state = state
+            fb = [BLACK] * (W * H)
+            draw_pet(fb, state, frame % 2, cfg)
+            draw_bar(fb, level, frac, daily, tokps, cfg)
+            if state == "sick":
+                c = cfg["COLOR_SICK"]
+                fill(fb, 0, 0, W, 2, c); fill(fb, 0, H - 2, W, 2, c)
+                fill(fb, 0, 0, 2, H, c); fill(fb, W - 2, 0, 2, H, c)
+            paint(fb)
+            heartbeat()
+            # sleep in <=1 s steps with heartbeats so a long FRAME_SEC never lets the panel revert
+            end = time.time() + cfg["FRAME_SEC"]
+            while running and time.time() < end:
+                time.sleep(max(0.0, min(1.0, end - time.time())))
+                if time.time() < end:
+                    heartbeat()
+            frame += 1
+    finally:
+        subprocess.run(["systemctl", "start", "ht32-panel.service"], check=False)
+
+if __name__ == "__main__":
+    selftest() if sys.argv[1:] == ["--selftest"] else main()

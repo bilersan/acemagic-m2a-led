@@ -1,0 +1,12 @@
+[Unit]
+Description=mb token-fed panel pet (GLM-5.3 usage mascot)
+Wants=mb-tensorfold.service
+After=mb-tensorfold.service
+[Service]
+ExecStartPre=/usr/bin/systemctl stop ht32-panel.service
+ExecStart=/usr/local/bin/mb-pet
+ExecStopPost=/usr/bin/systemctl start ht32-panel.service
+Restart=on-failure
+RestartSec=3
+[Install]
+WantedBy=multi-user.target

@@ -156,6 +156,62 @@ Runs every 60 s via `mb-status.timer` and writes the EC only on state changes.
 `sudo mb-status test-alarm` / `test-normal` preview the visuals without touching
 the state machine.
 
+## Token-fed panel pet (`examples/mb-pet`)
+
+`mb-pet` turns the front panel (Holtek `04d9:fd01`, 320×170 RGB565) into a small
+pet that eats LLM tokens. It reads the `tensorfold:prompt_tokens_total`,
+`tensorfold:generation_tokens_total` and `tensorfold:requests_running` series from a
+Prometheus endpoint and draws directly over USB (python3 + `python3-usb`, no other
+dependencies). While it runs it takes the panel over from `ht32-panel.service`; the
+health card comes back when the pet stops.
+
+States, highest priority first:
+
+| State | When | Look |
+|---|---|---|
+| sick | `/var/lib/mb-status/state` is `alarm` (see mb-status above) | red, dizzy eyes, flat mouth, red border |
+| excited | tok/s > `EXCITED_TOKPS` or a request is running | cyan, bouncing |
+| eating | tok/s > 0 | green, blinking |
+| sleep | inside `SLEEP_START`..`SLEEP_END` and no tokens | blue, closed eyes |
+| idle | otherwise | dim green |
+
+The bottom bar shows the level (`L1`..`Ln`, from lifetime tokens crossing the
+`LEVELS` milestones) with a progress bar to the next milestone, and below it the
+tokens eaten today (local date, e.g. `84.2k today`) and the current tok/s.
+Lifetime and daily baselines persist in `/var/lib/mb-pet/state.json` and survive
+restarts of both the pet and the feeder (counter resets are detected).
+
+`/etc/mb-pet.conf` (optional, `KEY=VALUE`; see `examples/mb-pet/mb-pet.conf`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `LEVELS` | `0,500000,2000000,5000000,10000000` | lifetime token milestones → L1..L5 |
+| `EXCITED_TOKPS` | `200` | tok/s threshold for excited |
+| `POLL_SEC` | `5` | metrics poll interval |
+| `FRAME_SEC` | `0.5` | animation frame time (heartbeats continue every ≤1 s) |
+| `SLEEP_START` / `SLEEP_END` | `23` / `7` | sleep window, local hours (wraps midnight) |
+| `COLOR_NORMAL` / `COLOR_EXCITED` / `COLOR_SLEEP` / `COLOR_SICK` | `0x07E0` / `0x07FF` / `0x003F` / `0xF800` | RGB565 body colors |
+
+**Feeder prerequisite:** the metrics live on another host. `mb-tensorfold.service`
+keeps an SSH tunnel from `127.0.0.1:30000` to `127.0.0.1:30000` on `192.168.68.52`,
+so root on the unit needs key-based SSH access to that host (edit the unit for a
+different host or user). Check with `curl -s http://127.0.0.1:30000/metrics`.
+Without the feeder the pet still runs and shows `--/s`.
+
+```sh
+sudo examples/mb-pet/install.sh
+sudo mb-pet --selftest   # offline logic/layout check, no panel access
+```
+
+Panel protocol used (verified on the unit): 4105-byte packets with the report byte
+dropped on the wire; region refresh `55 A2 x_lo x_hi y_lo y_hi w h` + big-endian
+RGB565 pixels (`w*h ≤ 2048`, full screen = 3×11 tiles); heartbeat `55 A1 F2 h m s`
+about once a second, otherwise the panel falls back to its firmware screen.
+
+Easter egg: `examples/mb-pet/mb-panel-smiley` (installed to `/usr/local/bin`) draws a big yellow smiley using the same
+protocol and holds it with heartbeats until Ctrl-C/SIGTERM (stop `mb-pet` first:
+`sudo systemctl stop mb-pet && sudo mb-panel-smiley`).
+
 ## Other models
 
 The vendor-tool family is shared, but **each unit's EC interface and register
